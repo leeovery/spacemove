@@ -1,16 +1,23 @@
 // spacemove: list macOS Spaces (named from Spaceman) and move the focused window to one.
 //
 //   spacemove list [--json]
-//   spacemove move <number | name | id:ID> [--follow] [--json] [--method auto|direct|compat|drag]
+//   spacemove move <number | name | id:ID> [--follow] [--json] [--method auto|assign|carry|bridged|direct|compat|drag]
 //   spacemove doctor
 //
-// Moving tries these routes, in order, and checks the WindowServer after each:
+// Moving tries this macOS's routes, in order, and checks the WindowServer after each.
+// From macOS 27.3, whose WindowManager rejects the bridged operation from every app:
+//   assign   SLSProcessAssignToSpace, set and then cleared: the Dock's Options > Assign To. Instant, but it
+//            moves every window the app has, so it's only for an app's only window.
+//   carry    CoreDockSendDragWindowMessage: the Dock holds the window, as if by its title bar, while we
+//            press "Switch to Desktop N". It moves any window, but the screen slides there (and back).
+// Before that:
 //   bridged  macOS 26.4+: an SLSBridgedMoveWindowsToManagedSpaceOperation handed to SkyLight's
 //            window-management bridge (WMClientWindowManager), which does the move for us. This is
 //            what exported SLSMoveWindowsToManagedSpace does internally, but only when
 //            SLSWindowManagementClientOperationsEnabled() says so; sending it directly skips that check.
 //   direct   SLSMoveWindowsToManagedSpace. Blocked by Apple for other apps' windows from 14.5.
 //   compat   yabai's 14.5 workaround: tag the target space with a compat ID, move the window to it.
+// On any:
 //   drag     only with --method drag: hold the title bar and press "Switch to Desktop N".
 
 import ApplicationServices
@@ -44,6 +51,9 @@ private typealias SetWorkspaceFn = @convention(c) (Int32, UnsafeMutablePointer<U
 private typealias HotKeyValueFn = @convention(c) (Int32, UnsafeMutablePointer<UInt16>, UnsafeMutablePointer<UInt16>, UnsafeMutablePointer<UInt32>) -> Int32
 private typealias HotKeyEnabledFn = @convention(c) (Int32) -> Bool
 private typealias SetHotKeyEnabledFn = @convention(c) (Int32, Bool) -> Int32
+private typealias DisplaySpaceFn = @convention(c) (Int32, CFString) -> UInt64
+private typealias AssignProcessFn = @convention(c) (Int32, pid_t, UInt64) -> Int32
+private typealias DockDragWindowFn = @convention(c) (Int32, UInt32) -> Void
 private typealias AXWindowIDFn = @convention(c) (AXUIElement, UnsafeMutablePointer<UInt32>) -> AXError
 
 private enum SLS {
@@ -57,6 +67,9 @@ private enum SLS {
     static let hotKeyValue = resolve(["CGSGetSymbolicHotKeyValue", "SLSGetSymbolicHotKeyValue"], as: HotKeyValueFn.self)
     static let hotKeyEnabled = resolve(["CGSIsSymbolicHotKeyEnabled", "SLSIsSymbolicHotKeyEnabled"], as: HotKeyEnabledFn.self)
     static let setHotKeyEnabled = resolve(["CGSSetSymbolicHotKeyEnabled", "SLSSetSymbolicHotKeyEnabled"], as: SetHotKeyEnabledFn.self)
+    static let displaySpace = resolve(["SLSManagedDisplayGetCurrentSpace", "CGSManagedDisplayGetCurrentSpace"], as: DisplaySpaceFn.self)
+    static let assignProcess = resolve(["SLSProcessAssignToSpace", "CGSProcessAssignToSpace"], as: AssignProcessFn.self)
+    static let dockDragWindow = resolve(["CoreDockSendDragWindowMessage"], as: DockDragWindowFn.self)
     static let axWindowID = resolve(["_AXUIElementGetWindow"], as: AXWindowIDFn.self)
 
     static let cid: Int32 = mainConnection?() ?? 0
@@ -72,6 +85,9 @@ private enum SLS {
         ("GetSymbolicHotKeyValue", hotKeyValue != nil),
         ("IsSymbolicHotKeyEnabled", hotKeyEnabled != nil),
         ("SetSymbolicHotKeyEnabled", setHotKeyEnabled != nil),
+        ("ManagedDisplayGetCurrentSpace", displaySpace != nil),
+        ("ProcessAssignToSpace", assignProcess != nil),
+        ("CoreDockSendDragWindowMessage", dockDragWindow != nil),
         ("_AXUIElementGetWindow", axWindowID != nil),
     ]
 }
@@ -96,8 +112,11 @@ struct Space: Codable {
 
 func activeSpaceID() -> UInt64 { SLS.activeSpace?(SLS.cid) ?? 0 }
 
+/// Our Spaceman, then upstream's: both keep the same "spaceNames".
+let spacemanDomains = ["com.leeovery.Spaceman", "dev.ruittenb.Spaceman"]
+
 func spacemanNames() -> [UInt64: String] {
-    guard let data = UserDefaults(suiteName: "dev.ruittenb.Spaceman")?.data(forKey: "spaceNames"),
+    guard let data = spacemanDomains.lazy.compactMap({ UserDefaults(suiteName: $0)?.data(forKey: "spaceNames") }).first,
           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     else { return [:] }
     var names: [UInt64: String] = [:]
@@ -139,6 +158,9 @@ func spaces(of window: CGWindowID) -> [UInt64] {
     else { return [] }
     return (Unmanaged<CFArray>.fromOpaque(raw).takeRetainedValue() as? [NSNumber] ?? []).map(\.uint64Value)
 }
+
+/// The space a display is showing.
+func visibleSpace(on display: String) -> UInt64 { SLS.displaySpace?(SLS.cid, display as CFString) ?? 0 }
 
 func resolveTarget(_ query: String, in spaces: [Space]) throws -> Space {
     if query.hasPrefix("id:"), let id = UInt64(query.dropFirst(3)) {
@@ -247,15 +269,19 @@ func focus(_ element: AXUIElement, pid: pid_t) {
     AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
 }
 
-/// After sending a window away, give focus to the next window on this display, as closing one would.
-func focusNextWindow(after moved: CGWindowID, near frame: CGRect?) {
-    guard AXIsProcessTrusted() else { return }
+/// The front window left on this display, or failing that on any.
+func nextWindow(after moved: CGWindowID, near frame: CGRect?) -> WindowInfo? {
     let candidates = onScreenWindows().filter { info in
         info.layer == 0 && info.id != moved && info.bounds.width > 40 && info.bounds.height > 40
             && NSRunningApplication(processIdentifier: info.pid)?.activationPolicy == .regular
     }
     let sameDisplay = frame.flatMap { f in candidates.first(where: { displayID(containing: $0.bounds) == displayID(containing: f) }) }
-    guard let next = sameDisplay ?? candidates.first else { return }
+    return sameDisplay ?? candidates.first
+}
+
+/// After sending a window away, give focus to the next window on this display, as closing one would.
+func focusNextWindow(after moved: CGWindowID, near frame: CGRect?) {
+    guard AXIsProcessTrusted(), let next = nextWindow(after: moved, near: frame) else { return }
     let app = AXUIElementCreateApplication(next.pid)
     let windows: [AXUIElement] = axValue(app, kAXWindowsAttribute) ?? []
     if let element = windows.first(where: { windowID(of: $0) == next.id }) {
@@ -287,11 +313,12 @@ func displayID(forIdentifier identifier: String) -> CGDirectDisplayID? {
 }
 
 /// A space on another display: put the window on that display first, or it lands off-screen.
-func placeOnDisplay(_ window: FocusedWindow, frame: CGRect?, target: Space) {
+/// Returns whether it had to.
+func placeOnDisplay(_ window: FocusedWindow, frame: CGRect?, target: Space) -> Bool {
     guard let element = window.element, let frame,
           let targetDisplay = displayID(forIdentifier: target.display),
           displayID(containing: frame) != targetDisplay
-    else { return }
+    else { return false }
     let bounds = CGDisplayBounds(targetDisplay)
     var origin = CGPoint(x: bounds.minX + 40, y: bounds.minY + 40)
     var size = CGSize(width: min(frame.width, bounds.width - 80), height: min(frame.height, bounds.height - 80))
@@ -301,6 +328,7 @@ func placeOnDisplay(_ window: FocusedWindow, frame: CGRect?, target: Space) {
     if size != frame.size, let value = AXValueCreate(.cgSize, &size) {
         AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, value)
     }
+    return true
 }
 
 // MARK: - Mission Control shortcuts
@@ -362,6 +390,79 @@ func waitUntil(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
 
 func landed(_ window: CGWindowID, on target: UInt64, within timeout: TimeInterval = 0.4) -> Bool {
     waitUntil(timeout) { spaces(of: window).contains(target) }
+}
+
+/// Every normal window of an app that's on some space, minimised ones included: what assigning it moves.
+func windowsOnSpaces(of pid: pid_t) -> [CGWindowID] {
+    let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+    guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
+    return list.compactMap { info in
+        guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+              !spaces(of: id).isEmpty
+        else { return nil }
+        return id
+    }
+}
+
+/// Whether the Dock's Options > Assign To binds this app to a Desktop; clearing our assignment would drop that.
+func isBoundToSpace(_ pid: pid_t) -> Bool {
+    guard let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+          let bindings = UserDefaults(suiteName: "com.apple.spaces")?.dictionary(forKey: "app-bindings")
+    else { return false }
+    return bindings.keys.contains { $0.caseInsensitiveCompare(bundle) == .orderedSame }
+}
+
+func moveByAssigning(_ window: FocusedWindow, to target: UInt64) -> Bool {
+    guard let assign = SLS.assignProcess, windowsOnSpaces(of: window.pid) == [window.id], !isBoundToSpace(window.pid)
+    else { return false }
+    _ = assign(SLS.cid, window.pid, target)
+    defer { _ = assign(SLS.cid, window.pid, 0) }  // the window stays; new ones open where they normally would
+    return landed(window.id, on: target)
+}
+
+private enum DockDrag { static let start: Int32 = 1, end: Int32 = 2 }
+
+/// The Dock takes a window it holds along on a keyboard switch. The window has to be on the space its display shows.
+func moveByCarrying(_ window: FocusedWindow, frame: CGRect?, to target: Space, follow: Bool, in all: [Space]) -> Bool {
+    let start = visibleSpace(on: target.display)
+    guard let drag = SLS.dockDragWindow, AXIsProcessTrusted(), start != target.id, spaces(of: window.id) == [start],
+          let there = target.number.flatMap(desktopHotKey),
+          let back = all.first(where: { $0.id == start })?.number.flatMap(desktopHotKey)
+    else { return false }
+
+    // With nothing left behind to focus, the moved window's app stays active and macOS would switch back to it.
+    if !follow, nextWindow(after: window.id, near: frame) == nil,
+       let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first {
+        AXUIElementSetAttributeValue(
+            AXUIElementCreateApplication(finder.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        usleep(50_000)
+    }
+
+    // While the Dock holds a window it ignores every swipe between spaces, so let go however this ends.
+    for number in [SIGINT, SIGTERM, SIGHUP] {
+        signal(number) { _ in
+            SLS.dockDragWindow?(DockDrag.end, 0)
+            _exit(1)
+        }
+    }
+    drag(DockDrag.end, 0)  // anything a killed run left held
+    drag(DockDrag.start, window.id)
+    usleep(50_000)
+    press(there)
+    _ = waitUntil(1.5) { visibleSpace(on: target.display) == target.id }
+    drag(DockDrag.end, window.id)
+
+    let moved = landed(window.id, on: target.id)
+    if follow && moved { return true }
+    // Arriving activates the app in front there; leave before that and macOS switches back to it.
+    usleep(150_000)
+    for _ in 0..<3 where visibleSpace(on: target.display) != start {
+        press(back)
+        _ = waitUntil(1.0) { visibleSpace(on: target.display) == start }
+    }
+    return moved
 }
 
 private typealias MsgSendObject = @convention(c) (UnsafeRawPointer, Selector) -> UnsafeRawPointer?
@@ -434,6 +535,11 @@ func moveByDragging(_ window: FocusedWindow, frame: CGRect?, to target: Space, f
     return false
 }
 
+/// The routes worth trying unasked, in order. Drag moves the pointer, so it runs only when asked for by name.
+let autoRoutes: [String] =
+    ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0))
+    ? ["assign", "carry"] : ["bridged", "direct", "compat"]
+
 struct MoveResult: Codable {
     let ok: Bool
     let method: String
@@ -469,17 +575,23 @@ func move(to query: String, follow: Bool, method: String) throws -> MoveResult {
     if sourceID == target.id { return result("none", followed: false) }
 
     let frame = onScreenWindows().first(where: { $0.id == window.id })?.bounds
-    placeOnDisplay(window, frame: frame, target: target)
+    let onNewDisplay = placeOnDisplay(window, frame: frame, target: target)
+    if onNewDisplay, landed(window.id, on: target.id) {  // that display was showing the target already
+        if follow { return result("display", followed: switchTo(target, raising: window)) }
+        if windowArgument == nil { focusNextWindow(after: window.id, near: frame) }
+        return result("display", followed: false)
+    }
 
     let routes: [(String, () -> Bool)] = [
+        ("assign", { moveByAssigning(window, to: target.id) }),
+        ("carry", { moveByCarrying(window, frame: frame, to: target, follow: follow, in: all) }),
         ("bridged", { moveBridged(window.id, to: target.id) }),
         ("direct", { moveDirect(window.id, to: target.id) }),
         ("compat", { moveCompat(window.id, to: target.id) }),
         ("drag", { moveByDragging(window, frame: frame, to: target, from: source) }),
     ]
     var tried: [String] = []
-    // Drag moves the pointer and flips the screen, so it runs only when asked for by name.
-    for (name, attempt) in routes where method == name || (method == "auto" && name != "drag") {
+    for (name, attempt) in routes where method == name || (method == "auto" && autoRoutes.contains(name)) {
         tried.append(name)
         let ok = attempt()
         log(["window": window.id, "app": window.appName, "from": sourceID ?? 0, "to": target.id,
@@ -490,14 +602,19 @@ func move(to query: String, follow: Bool, method: String) throws -> MoveResult {
             if !follow, let source, let number = source.number, let back = desktopHotKey(number) { press(back) }
             return result(name, followed: follow)
         }
+        if name == "carry", follow {
+            // The screen is there already.
+            if let element = window.element { focus(element, pid: window.pid) }
+            return result(name, followed: true)
+        }
         if follow { return result(name, followed: switchTo(target, raising: window)) }
         if windowArgument == nil { focusNextWindow(after: window.id, near: frame) }
         return result(name, followed: false)
     }
     var reason = "macOS didn't move the window (tried \(tried.joined(separator: ", ")))"
-    if method == "drag" {
-        if !AXIsProcessTrusted() { reason += "; drag needs Accessibility" }
-        else if target.number.flatMap(desktopHotKey) == nil { reason += "; drag needs a \"Switch to Desktop \(target.number ?? 0)\" shortcut" }
+    if let route = tried.last, ["carry", "drag"].contains(route) {
+        if !AXIsProcessTrusted() { reason += "; \(route) needs Accessibility" }
+        else if target.number.flatMap(desktopHotKey) == nil { reason += "; \(route) needs a \"Switch to Desktop \(target.number ?? 0)\" shortcut" }
     }
     throw Failure(reason)
 }
@@ -528,6 +645,8 @@ func printJSON<T: Encodable>(_ value: T) {
 func doctor() {
     print("Accessibility trusted: \(AXIsProcessTrusted())")
     print("Connection: \(SLS.cid)")
+    print("Routes: \(autoRoutes.joined(separator: ", "))")
+    print("Labels: \(spacemanDomains.first { UserDefaults(suiteName: $0)?.data(forKey: "spaceNames") != nil } ?? "none")")
     print("Symbols:")
     for (name, found) in SLS.all { print("  \(found ? "ok     " : "MISSING") \(name)") }
     print("Spaces:")
@@ -563,8 +682,8 @@ do {
         }
     case "move":
         guard args.count >= 2 else { throw Failure("usage: spacemove move <number | name | id:ID> [--follow]") }
-        guard ["auto", "bridged", "direct", "compat", "drag"].contains(method) else {
-            throw Failure("--method is auto, bridged, direct, compat or drag")
+        guard ["auto", "assign", "carry", "bridged", "direct", "compat", "drag"].contains(method) else {
+            throw Failure("--method is auto, assign, carry, bridged, direct, compat or drag")
         }
         let result = try move(to: args.dropFirst().joined(separator: " "), follow: follow, method: method)
         if json { printJSON(result) } else { print("Moved \(result.app) to \(result.to.title) via \(result.method)") }
